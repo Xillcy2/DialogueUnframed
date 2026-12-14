@@ -17,7 +17,7 @@ public sealed class Entry : IMod
             var overlay = new DialogueOverlay(context, typeof(WorldCamera).Assembly, settings);
             context.AddSystem("face-each-other", build => new FaceEachOther(build.Find<DialogueSystem>(), settings), SystemAnchor.End);
             settings.Status = "Ready";
-            context.Log("Dialogue Unframed 2.1.0 enabled for native conversations.");
+            context.Log("Dialogue Unframed 2.2.1 enabled for native conversations.");
         }
         catch (Exception error)
         {
@@ -38,7 +38,10 @@ public sealed class DialogueSettings
     [Setting("Turn to face each other when dialogue opens", Hint = "The person you talk to and your character turn to face each other before the conversation starts.")]
     public bool FaceEachOther { get; set; } = true;
 
-    [Setting("Place dialogue on the left")]
+    [Setting("Center dialogue near the bottom", Hint = "Turn this off to use a side column.")]
+    public bool Center { get; set; } = true;
+
+    [Setting("Place dialogue on the left", Hint = "Use the left side instead of the center or right.")]
     public bool Left { get; set; }
 
     [Setting("Speech size (%)", Min = 75, Max = 160)]
@@ -48,16 +51,16 @@ public sealed class DialogueSettings
     public int Replies { get; set; } = 100;
 
     [Setting("Column width (%)", Min = 22, Max = 65)]
-    public int Width { get; set; } = 35;
+    public int Width { get; set; } = 46;
 
     [Setting("Translucent text backing")]
     public bool Backing { get; set; }
 
     [Setting("Soft-edged dialogue backing", Hint = "Add a dark backing that fades out around the speech and replies.")]
-    public bool SoftBacking { get; set; }
+    public bool SoftBacking { get; set; } = true;
 
     [Setting("Prioritize dialogue over game text", Hint = "Keep the conversation above the HUD and hide non-interactive captions that overlap it.")]
-    public bool DialoguePriority { get; set; }
+    public bool DialoguePriority { get; set; } = true;
 
     [Setting("Frame the speaker when dialogue opens", Hint = "Move and zoom the camera once to show the speaker from head to feet.")]
     public bool AutoFrame { get; set; } = true;

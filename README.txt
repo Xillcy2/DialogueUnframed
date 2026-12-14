@@ -1,5 +1,5 @@
-Dialogue Unframed 2.2.0 for MeitouClient on Windows
-Needs the newest Meitou (built and tested on Meitou 0.26.2). An older
+Dialogue Unframed 2.2.1 for MeitouClient on Windows
+Needs the newest Meitou (built and tested on Meitou 0.28.2). An older
 Meitou does not load it and says which version it needs: update Meitou in the
 launcher.
 

@@ -6,6 +6,7 @@ using System.Numerics;
 using System.Reflection;
 using HarmonyLib;
 using Meitou.Data.Ui;
+using Meitou.Data.Textures;
 using Meitou.Game.Host;
 using Meitou.Game.Host.Input;
 using Meitou.Game.Rendering.Ui;
@@ -25,21 +26,25 @@ internal sealed class DialogueOverlay
     private const int HistoryLimit = 32;
     private static readonly Vector4 Voice = new(1, 0.98f, 0.91f, 1);
     private static readonly Vector4 Focus = new(1, 0.82f, 0.49f, 1);
+    private static readonly Vector4 Secondary = new(.93f, .89f, .81f, 1);
     private static DialogueOverlay current;
 
     private readonly ModContext context;
     private readonly DialogueSettings settings;
     private readonly ConversationCamera camera = new();
-    private readonly FieldInfo playerField, sessionField, painterField, widthField, heightField, screensField;
+    private readonly FieldInfo playerField, painterField, widthField, heightField, screensField;
+    // Meitou 0.28: the interface's session is the internal property Session of type ClientSession (a local game's WorldSession, or a
+    // multiplayer client's replica, where the game's own dialogue window is left alone).
+    private readonly PropertyInfo sessionField;
     private readonly PropertyInfo snapshot, standardPixels, stealthView, showNames, follow;
-    private readonly MethodInfo project, tagAnchor, nativeAction, pick, close;
+    private readonly MethodInfo project, tagAnchor, nativeAction, nativeChoices, pick, close;
     private readonly Dictionary<(string Text, float Width, int Size, int Height), float> measurements = new();
     private readonly List<string> history = new();
     private readonly List<UiControl> visibleReplies = new();
     private object dialogue, player, session;
     private ConversationView branch;
     private UiRect zone;
-    private int selected, first, generation, speechOffset, nextSpeechOffset;
+    private int selected, first, generation, speechOffset, nextSpeechOffset, replyCount;
     private bool alternate, compact, showHistory, failed, choiceSent, settling;
     private (CharacterId Npc, CharacterId Player) holdKey;
     private long holdSeen = -1, holdBegan = -1;
@@ -54,8 +59,8 @@ internal sealed class DialogueOverlay
         var window = engine.GetType("Meitou.Game.Ui.DialogueWindow", true);
         var owner = engine.GetType("Meitou.Game.PlayerInterface", true);
         playerField = AccessTools.GetDeclaredFields(window).Single(field => field.FieldType == owner);
-        sessionField = Field(owner, "Session");
-        snapshot = Property(sessionField.FieldType, "CurrentSnapshot");
+        sessionField = Property(owner, "Session");
+        snapshot = Property(sessionField.PropertyType, "CurrentSnapshot");
         painterField = Field(owner, "UiPainter");
         widthField = Field(owner, "Width");
         heightField = Field(owner, "Height");
@@ -68,6 +73,7 @@ internal sealed class DialogueOverlay
             ?? throw new MissingMethodException(stealthView.PropertyType.FullName, "TagAnchor");
         follow = Property(owner, "Follow");
         nativeAction = Method(window, "DialogueAction", typeof(MyGuiEvent));
+        nativeChoices = Method(window, "Choices", typeof(ConversationView));
         var host = screensField.FieldType;
         pick = Method(host, "HitTest", typeof(Vector2));
         close = Method(host, "Close", typeof(string));
@@ -76,7 +82,7 @@ internal sealed class DialogueOverlay
         Patch(Method(owner, "AddFrameControls", typeof(List<UiControl>), typeof(bool)), postfix: nameof(AfterFrameControls));
         Patch(Method(window, "AddDialogueChoices", typeof(List<UiControl>)), postfix: nameof(AfterChoices));
         Patch(Method(window, "SyncDialogueScreen"), prefix: nameof(BeforeSync), postfix: nameof(AfterSync));
-        Patch(Method(typeof(WorldSession), "CameraAt"), prefix: nameof(BeforeCamera));
+        Patch(Method(typeof(ClientSession), "CameraAt"), prefix: nameof(BeforeCamera));   // on the base session since Meitou 0.28
         Patch(Method(window, "DialogueKey", typeof(Key)), prefix: nameof(BeforeKey), postfix: nameof(AfterKey));
         Patch(nativeAction, prefix: nameof(BeforeAction));
         Patch(Method(host, "PointerDown", typeof(Vector2)), prefix: nameof(BeforePointerDown));
@@ -190,11 +196,11 @@ internal sealed class DialogueOverlay
         return false;
     }
 
-    private static void BeforeCamera(WorldSession __instance)
+    private static void BeforeCamera(ClientSession __instance)
     {
         var mod = current;
-        if (mod == null || mod.failed) return;
-        try { mod.camera.Advance(__instance); }
+        if (mod == null || mod.failed || __instance is not WorldSession world) return;
+        try { mod.camera.Advance(world); }
         catch (Exception error) { mod.Fail(error); }
     }
 
@@ -270,7 +276,7 @@ internal sealed class DialogueOverlay
         branch = talk;
         generation++;
         heldName = null;
-        selected = first = speechOffset = nextSpeechOffset = 0;
+        selected = first = speechOffset = nextSpeechOffset = replyCount = 0;
         compact = false;
         choiceSent = false;
         showHistory = false;
@@ -305,35 +311,42 @@ internal sealed class DialogueOverlay
                 return;
             }
 
+            // The host also exposes replies added by UI extensions. Validate against the same list
+            // that produced the controls so an extra row retains its native index and callback.
             var replies = controls.Where(c => c.Action.StartsWith(Choice, StringComparison.Ordinal)).ToArray();
-            if (replies.Length != talk.Choices.Count || replies.Where((c, i) => c.Action != Choice + i).Any())
+            var choices = Choices(talk);
+            if (replies.Length != choices.Count || replies.Where((c, i) => c.Action != Choice + i).Any())
             {
-                Fallback($"Native window for unmatched replies ({replies.Length} controls for {talk.Choices.Count} choices)");
+                Fallback($"Native window for unmatched replies ({replies.Length} controls for {choices.Count} choices)");
                 return;
             }
+            replyCount = replies.Length;
 
             int width = (int)widthField.GetValue(player), height = (int)heightField.GetValue(player);
             float line = (float)standardPixels.GetValue(player);
             int speech = (int)(Math.Clamp(Math.Max(line, height * .022f), 18, 44) * settings.Speech / 100);
             int reply = (int)(Math.Clamp(Math.Max(line, height * .019f), 16, 38) * settings.Replies / 100);
-            float margin = Math.Max(14, reply * 1.4f);
-            float column = Math.Min(width - 2 * margin, Math.Max(width * settings.Width / 100f, 21 * line));
-            float left = settings.Left ? margin : width - margin - column;
-            float top = Math.Max(margin, height * .065f);
-            float bottom = height - Math.Max(margin, height * .10f);
+            float feather = Math.Clamp(reply * 3.5f, 45, 96);
+            float margin = Math.Max(14, settings.SoftBacking ? feather * 1.25f : reply * 1.4f);
+            float column = Math.Min(width - 2 * margin, Math.Clamp(width * settings.Width / 100f, 22 * reply, 34 * reply));
+            bool centered = settings.Center && !settings.Left;
+            float left = centered ? (width - column) / 2 : settings.Left ? margin : width - margin - column;
+            float top = Math.Max(margin, height * (centered ? .43f : .065f));
+            float bottom = height - Math.Max(margin, height * .12f);
             if (column <= 0 || bottom - top < 5 * reply) return;
 
             var next = new List<UiControl>();
             var heading = string.IsNullOrWhiteSpace(talk.SpeakerName) ? "Conversation" : talk.SpeakerName;
             float y = top;
-            AddText(next, "speaker", heading, left, ref y, column, reply, height, painter);
-            
+            AddText(next, "speaker", heading, left, ref y, column, reply, height, painter, Secondary);
+
             string lineText = talk.Text ?? "";
             float footerHeight = reply * 1.8f;
             bool paid = HasPrice(lineText) || replies.Any(c => HasPrice(c.Caption));
             float speechLimit = Math.Max(speech * 1.5f, (bottom - y - footerHeight * (paid ? 4 : 3)) * .55f);
             string page = SpeechPage(painter, lineText, column, speech, height, speechLimit);
-            AddText(next, "speech", page, left, ref y, column, speech, height, painter);
+            AddText(next, "speech", page, left, ref y, column, speech, height, painter, Voice);
+            y += reply * .42f;
             if (speechOffset > 0 || nextSpeechOffset < lineText.Length)
             {
                 AddButton(next, "restart-speech", "Start of speech", left, y, column / 2, footerHeight, reply, speechOffset > 0);
@@ -342,9 +355,9 @@ internal sealed class DialogueOverlay
             }
             // The host exposes balance for every conversation. Price markers come from native dialogue effects.
             if (paid)
-                AddText(next, "balance", $"Cats: {talk.PlayerMoney:N0}", left, ref y, column, reply, height, painter);
+                AddText(next, "balance", $"Cats: {talk.PlayerMoney:N0}", left, ref y, column, reply, height, painter, Secondary);
 
-            float limit = bottom - footerHeight * 2;
+            float limit = bottom - footerHeight * 2 - reply * .30f;
             if (y > limit) { Fallback("Native window for long speech"); return; }
             if (showHistory)
             {
@@ -352,7 +365,7 @@ internal sealed class DialogueOverlay
                 {
                     float h = Measure(painter, history[i], column, reply, height) + reply * .35f;
                     if (y + h > limit) break;
-                    AddText(next, "history-" + i, history[i], left, ref y, column, reply, height, painter);
+                    AddText(next, "history-" + i, history[i], left, ref y, column, reply, height, painter, Voice);
                 }
             }
             else
@@ -360,14 +373,19 @@ internal sealed class DialogueOverlay
                 for (int i = first; i < replies.Length; i++)
                 {
                     var source = replies[i];
-                    float row = Math.Max(reply * 1.45f, Measure(painter, source.Caption, column, reply, height) + reply * .4f);
+                    float inset = Math.Max(9, reply * .75f);
+                    float replyWidth = column - inset;
+                    float row = Math.Max(reply * 1.55f, Measure(painter, source.Caption, replyWidth, reply, height) + reply * .45f);
                     if (y + row > limit) break;
                     var control = source with
                     {
-                        Name = $"{Prefix}{generation}-{i}", Bounds = new(left, y, column, row),
+                        Name = $"{Prefix}{generation}-{i}", Bounds = new(left + inset, y, replyWidth, row),
                         Skin = "", Properties = MergeStyle(source, reply), Background = Backing,
-                        TextColour = i == selected ? Focus : source.TextColour ?? Voice, HoverColour = Focus, Clip = null
+                        TextColour = Voice, HoverColour = Vector4.One, Clip = null
                     };
+                    if (i == selected)
+                        next.Add(new(Prefix + "selection", "Widget", new(left, y + (row - reply) / 2, 3, reply),
+                            "", "", "", true, EmptyProperties, Focus, Pickable: false));
                     next.Add(control);
                     visibleReplies.Add(control);
                     y += row;
@@ -385,11 +403,23 @@ internal sealed class DialogueOverlay
                 }
             }
 
+            y += reply * .30f;
             AddButton(next, "leave", "Leave", left, y, column / 3, footerHeight, reply);
             AddButton(next, "history", showHistory ? "Replies" : "History", left + column / 3, y, column / 3, footerHeight, reply);
             AddButton(next, "native", "Original", left + 2 * column / 3, y, column / 3, footerHeight, reply);
+            if (centered)
+            {
+                float offset = bottom - y - footerHeight;
+                for (int i = 0; i < next.Count; i++)
+                {
+                    var bounds = next[i].Bounds;
+                    next[i] = next[i] with { Bounds = bounds with { Y = bounds.Y + offset } };
+                }
+                top += offset;
+                y += offset;
+            }
             zone = new(left, top, column, y + footerHeight - top);
-            if (settings.SoftBacking) AddSoftBacking(next, Math.Clamp(reply * .65f, 9, 20));
+            if (settings.SoftBacking) AddSoftBacking(next, painter, feather, width);
             AddNames(next, (WorldSnapshot)snapshot.GetValue(session), talk, painter, width, height, line);
             controls.Clear();
             controls.AddRange(next);
@@ -418,39 +448,46 @@ internal sealed class DialogueOverlay
 
     private Vector4 Backing => settings.Backing && !settings.SoftBacking ? new(0, 0, 0, .60f) : Vector4.Zero;
 
-    private void AddSoftBacking(List<UiControl> controls, float feather)
-    {
-        const float opacity = .72f;
-        const int steps = 8;
-        var backing = new List<UiControl>(1 + steps * 4);
-        var core = Expand(zone, feather * .4f);
-        AddShade(backing, core, opacity);
+    private const string FadeTexture = Prefix + "fade";
+    private static readonly Dictionary<string, string> EmptyProperties = new();
+    private static readonly Dictionary<string, string> FadeProperties = new() { ["ImageTexture"] = FadeTexture };
 
-        var inner = core;
-        for (int step = 1; step <= steps; step++)
-        {
-            var outer = Expand(core, feather * step / steps);
-            float t = (step - .5f) / steps;
-            float alpha = opacity * (1 - t * t * (3 - 2 * t));
-            float band = inner.X - outer.X;
-            float innerRight = inner.X + inner.Width;
-            AddShade(backing, new(outer.X, outer.Y, outer.Width, band), alpha);
-            AddShade(backing, new(outer.X, inner.Y + inner.Height, outer.Width, band), alpha);
-            AddShade(backing, new(outer.X, inner.Y, band, inner.Height), alpha);
-            AddShade(backing, new(innerRight, inner.Y, band, inner.Height), alpha);
-            inner = outer;
-        }
-        controls.InsertRange(0, backing);
+    private void AddSoftBacking(List<UiControl> controls, UiPainter painter, float feather, int width)
+    {
+        if (!painter.HasTexture(FadeTexture))
+            painter.SetImage(FadeTexture, CreateFade(), false);
+
+        // The full-strength center covers the text. The larger translucent edges dissolve into the scene.
+        float fadeX = Math.Min(feather * 1.6f, width * .09f);
+        float fadeY = Math.Min(feather, zone.Height * .42f);
+        var bounds = new UiRect(zone.X - fadeX, zone.Y - fadeY, zone.Width + 2 * fadeX, zone.Height + 2 * fadeY);
+        controls.Insert(0, new(Prefix + "shade", "ImageBox", bounds, "", "", "", true, FadeProperties,
+            Vector4.Zero, Pickable: false));
     }
 
-    private static UiRect Expand(UiRect rect, float amount) =>
-        new(rect.X - amount, rect.Y - amount, rect.Width + 2 * amount, rect.Height + 2 * amount);
+    private static RgbaImage CreateFade()
+    {
+        const int size = 128;
+        var rgba = new byte[size * size * 4];
+        for (int y = 0; y < size; y++)
+        {
+            float vertical = FadeAt(y / (size - 1f), .23f);
+            for (int x = 0; x < size; x++)
+            {
+                float horizontal = FadeAt(x / (size - 1f), .13f);
+                rgba[(y * size + x) * 4 + 3] = (byte)MathF.Round(225 * horizontal * vertical);
+            }
+        }
+        return new RgbaImage(size, size, rgba);
+    }
 
-    private static readonly Dictionary<string, string> EmptyProperties = new();
+    private static float FadeAt(float fraction, float edge)
+    {
+        float distance = Math.Min(fraction, 1 - fraction);
+        float t = Math.Min(1, distance / edge);
+        return t * t * (3 - 2 * t);
+    }
 
-    private static void AddShade(List<UiControl> backing, UiRect bounds, float opacity) =>
-        backing.Add(new(Prefix + "shade-" + backing.Count, "Widget", bounds, "", "", "", true,
-            EmptyProperties, new Vector4(.025f, .021f, .017f, opacity), Pickable: false));
     private static Dictionary<string, string> Style(int pixels, string align = "Left VCenter") => new()
     {
         ["FontName"] = Font, ["FontPixels"] = pixels.ToString(), ["WordWrap"] = "true",
@@ -511,18 +548,18 @@ internal sealed class DialogueOverlay
     }
 
     private void AddText(List<UiControl> next, string name, string text, float left, ref float y,
-        float width, int size, int height, UiPainter painter)
+        float width, int size, int height, UiPainter painter, Vector4 colour)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
         float row = Measure(painter, text, width, size, height) + size * .35f;
-        next.Add(new(Prefix + name, "TextBox", new(left, y, width, row), text, "", "", true, Style(size), Backing, Voice, Pickable: false));
+        next.Add(new(Prefix + name, "TextBox", new(left, y, width, row), text, "", "", true, Style(size), Backing, colour, Pickable: false));
         y += row;
     }
 
     private void AddButton(List<UiControl> next, string name, string text, float left, float top,
         float width, float height, int size, bool enabled = true) =>
         next.Add(new(Prefix + name, "Button", new(left, top, width, height), text, Prefix + name, "", enabled,
-            Style(size, "Center"), Backing, Voice, Focus));
+            Style(size, "Center"), Backing, Secondary, Focus));
 
     private void AddNames(List<UiControl> next, WorldSnapshot view, ConversationView talk, UiPainter painter, int width, int height, float line)
     {
@@ -602,8 +639,8 @@ internal sealed class DialogueOverlay
 
     private void Scroll(int delta)
     {
-        if (branch.Choices.Count == 0 || (delta > 0 && first + visibleReplies.Count >= branch.Choices.Count)) return;
-        first = Math.Clamp(first + delta, 0, branch.Choices.Count - 1);
+        if (replyCount == 0 || (delta > 0 && first + visibleReplies.Count >= replyCount)) return;
+        first = Math.Clamp(first + delta, 0, replyCount - 1);
         heldName = null;
     }
 
@@ -661,12 +698,18 @@ internal sealed class DialogueOverlay
         return action.StartsWith(Choice, StringComparison.Ordinal) && int.TryParse(action[Choice.Length..], out index);
     }
 
+    private IReadOnlyList<string> Choices(ConversationView talk) =>
+        (IReadOnlyList<string>)nativeChoices.Invoke(dialogue, new object[] { talk });
+
     private void RecordChoice(int index)
     {
-        if (index < 0 || index >= branch.Choices.Count || choiceSent) return;
-        choiceSent = true;
+        if (choiceSent || index < 0) return;
+        var choices = Choices(branch);
+        if (index >= choices.Count) return;
+        // UI extension callbacks can leave this conversation open for another action.
+        choiceSent = index < branch.Choices.Count;
         heldName = null;
-        Remember($"{branch.PlayerName}: {branch.Choices[index]}");
+        Remember($"{branch.PlayerName}: {choices[index]}");
     }
 
     private static bool BeforeKey(object __instance, Key __0, ref bool __result)
@@ -687,7 +730,7 @@ internal sealed class DialogueOverlay
         }
         else if (mod.compact && !mod.showHistory && (__0 == Key.Up || __0 == Key.Down))
         {
-            int count = mod.branch.Choices.Count;
+            int count = mod.replyCount;
             if (count > 0)
             {
                 mod.selected = Math.Clamp(mod.selected + (__0 == Key.Up ? -1 : 1), 0, count - 1);

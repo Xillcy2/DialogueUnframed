@@ -1,1 +1,1 @@
-{"id":"DialogueUnframed","apiVersion":4,"version":"2.2.0","gameVersion":">=0.26.2","assemblies":["DialogueUnframed.dll"],"entry":"DialogueUnframed.Entry"}
+{"id":"DialogueUnframed","apiVersion":9,"version":"2.2.1","gameVersion":">=0.28.2","assemblies":["DialogueUnframed.dll"],"entry":"DialogueUnframed.Entry"}

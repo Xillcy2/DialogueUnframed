@@ -1,6 +1,6 @@
 # DialogueUnframed
 
-Source snapshot for version 2.2.0. The installable release is on Steam Workshop.
+Source snapshot for version 2.2.1. The installable release is on Steam Workshop.
 
 [Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3842473463) · [GitHub source](https://github.com/Xillcy2/DialogueUnframed)
 
