@@ -32,7 +32,7 @@ internal sealed class DialogueOverlay
     private readonly ModContext context;
     private readonly DialogueSettings settings;
     private readonly ConversationCamera camera = new();
-    private readonly FieldInfo playerField, painterField, widthField, heightField, screensField;
+    private readonly FieldInfo playerField, widthField, heightField, screensField;
     // Meitou 0.28: the interface's session is the internal property Session of type ClientSession (a local game's WorldSession, or a
     // multiplayer client's replica, where the game's own dialogue window is left alone).
     private readonly PropertyInfo sessionField;
@@ -61,7 +61,17 @@ internal sealed class DialogueOverlay
         playerField = AccessTools.GetDeclaredFields(window).Single(field => field.FieldType == owner);
         sessionField = Property(owner, "Session");
         snapshot = Property(sessionField.PropertyType, "CurrentSnapshot");
-        painterField = Field(owner, "UiPainter");
+        canMeasure = Property(owner, "CanMeasureUiText");
+        textures = Property(owner, "UiTextures");
+        nativeHud = Property(owner, "NativeMeitouHud");
+        composer = Property(owner, "HudComposer");
+        dialogActive = Field(composer.PropertyType, "_frontendDialogActive");
+        choices = Method(window, "Choices", typeof(ConversationView));
+        skipScreen = Property(typeof(MyGuiScreenHost), "SkipScreen");
+        Patch(AccessTools.DeclaredMethod(typeof(MyGuiScreenHost), "Arrange") ?? throw new MissingMethodException("MyGuiScreenHost", "Arrange"), prefix: nameof(BeforeArrange));
+        Patch(AccessTools.DeclaredMethod(engine.GetType("Meitou.Game.Ui.Hud.MeitouDialogueWindow", true), "Draw") ?? throw new MissingMethodException("MeitouDialogueWindow", "Draw"),
+            prefix: nameof(BeforeNativePanel));
+        measureText = Method(owner, "MeasureUiPixelText", typeof(string), typeof(float), typeof(int), typeof(float));
         widthField = Field(owner, "Width");
         heightField = Field(owner, "Height");
         screensField = Field(owner, "FaithfulScreens");
@@ -91,6 +101,18 @@ internal sealed class DialogueOverlay
         current = this;
         context.AddDebugCommand("Dialogue Unframed status", _ => settings.Status);
         context.AddDebugCommand("Recent conversation", _ => history.Count == 0 ? "No conversation yet." : string.Join("\n", history));
+    }
+
+    private readonly PropertyInfo canMeasure, textures;
+    private readonly MethodInfo measureText;
+
+    /// <summary>The interface's own text measure and pictures. They work in the Meitou style too, which has no UiPainter.</summary>
+    private sealed record Ruler(MethodInfo Measure, object Player, UiTextureStore Store)
+    {
+        public UiPainter.TextSize MeasurePixelText(string text, float width, int pixels, float scale) =>
+            (UiPainter.TextSize)Measure.Invoke(Player, new object[] { text, width, pixels, scale });
+        public bool HasTexture(string name) => Store.HasTexture(name);
+        public void SetImage(string name, RgbaImage image, bool srgb) => Store.SetImage(name, image, srgb);
     }
 
     private static FieldInfo Field(Type type, string name) => AccessTools.Field(type, name)
@@ -124,7 +146,49 @@ internal sealed class DialogueOverlay
         control.Name.StartsWith(Prefix, StringComparison.Ordinal)
         && !control.Name.StartsWith(Prefix + "name-", StringComparison.Ordinal);
 
-    private static void AfterChoices(object __instance, List<UiControl> __0) => current?.Arrange(__instance, __0);
+    private static void AfterChoices(object __instance, List<UiControl> __0)
+    {
+        if (current is not { } mod) return;
+        // The Meitou style lays the original window's replies out for nobody: made here, as DialogueChoiceLayout makes them.
+        if (mod.nativeHud.GetValue(mod.playerField.GetValue(__instance)) is true && !__0.Any(c => c.Action.StartsWith(Choice, StringComparison.Ordinal))
+            && __0.FirstOrDefault(c => c.Name == "PlayerDialog") is { } box
+            && ((WorldSnapshot)mod.snapshot.GetValue(mod.sessionField.GetValue(mod.playerField.GetValue(__instance)))).Conversation is { } talk)
+        {
+            var texts = (IReadOnlyList<string>)mod.choices.Invoke(__instance, new object[] { talk });
+            for (int i = 0; i < texts.Count; i++)
+                __0.Add(new(Choice + i, "Button", box.Bounds, $"{i + 1}. {texts[i]}", Choice + i, "", true, EmptyProperties, Vector4.Zero));
+        }
+        mod.Arrange(__instance, __0);
+        mod.shown = !mod.failed && __0.Any(IsColumnControl);
+        // The Meitou style draws its own dialogue panel: the original's window, which it leaves out, is only there for our column.
+        if (!mod.shown && mod.nativeHud.GetValue(mod.player ?? mod.playerField.GetValue(__instance)) is true) __0.Clear();
+    }
+
+    /// <summary>The Meitou style leaves the original's dialogue screen out of the arrangement; our column is made from it.</summary>
+    private static void BeforeArrange(MyGuiScreenHost __instance)
+    {
+        if (current is not { failed: false } mod || skipScreen.GetValue(__instance) is not Func<string, bool> skip || ReferenceEquals(skip, ourSkip)) return;
+        if (!ReferenceEquals(skip, theirSkip)) (theirSkip, ourSkip) = (skip, id => id != "dialogue" && skip(id));
+        skipScreen.SetValue(__instance, ourSkip);
+    }
+
+    /// <summary>The Meitou style's own dialogue panel is held back only while our column shows.</summary>
+    private static bool BeforeNativePanel(ref bool __result)
+    {
+        if (current is not { failed: false, shown: true } mod || mod.screensField.GetValue(mod.player) is not MyGuiScreenHost host || !host.IsOpen("dialogue")) return true;
+        __result = false;
+        // With its panel held back the native HUD must not take the clicks and keys either: they go to our column, as in the original style.
+        if (host.OpenScreens.LastOrDefault() == "dialogue" && mod.composer.GetValue(mod.player) is { } hud) mod.dialogActive.SetValue(hud, false);
+        return false;
+    }
+
+    private static PropertyInfo skipScreen;
+    private static Func<string, bool> theirSkip, ourSkip;
+    private readonly PropertyInfo nativeHud, composer;
+    private readonly FieldInfo dialogActive;
+    private readonly MethodInfo choices;
+    private bool shown;
+
     private static bool BeforeSync(object __instance)
     {
         var mod = current;
@@ -298,7 +362,8 @@ internal sealed class DialogueOverlay
             compact = false;
             visibleReplies.Clear();
             if (branch == null || settings.Native != alternate) return;
-            if (painterField.GetValue(player) is not UiPainter painter) return;
+            if (canMeasure.GetValue(player) is not true || textures.GetValue(player) is not UiTextureStore store) return;
+            var painter = new Ruler(measureText, player, store);
             var talk = ((WorldSnapshot)snapshot.GetValue(session)).Conversation;
             if (!controls.Any(c => c.Name == "PlayerDialog") || controls.Any(c => c.Pickable != false
                 && !string.IsNullOrEmpty(c.Action)
@@ -452,7 +517,7 @@ internal sealed class DialogueOverlay
     private static readonly Dictionary<string, string> EmptyProperties = new();
     private static readonly Dictionary<string, string> FadeProperties = new() { ["ImageTexture"] = FadeTexture };
 
-    private void AddSoftBacking(List<UiControl> controls, UiPainter painter, float feather, int width)
+    private void AddSoftBacking(List<UiControl> controls, Ruler painter, float feather, int width)
     {
         if (!painter.HasTexture(FadeTexture))
             painter.SetImage(FadeTexture, CreateFade(), false);
@@ -511,7 +576,7 @@ internal sealed class DialogueOverlay
                 CultureInfo.InvariantCulture, out _);
     }
 
-    private string SpeechPage(UiPainter painter, string line, float width, int size, int height, float budget)
+    private string SpeechPage(Ruler painter, string line, float width, int size, int height, float budget)
     {
         string remaining = line[speechOffset..];
         nextSpeechOffset = line.Length;
@@ -537,7 +602,7 @@ internal sealed class DialogueOverlay
         return remaining[..split];
     }
 
-    private float Measure(UiPainter painter, string text, float width, int size, int height)
+    private float Measure(Ruler painter, string text, float width, int size, int height)
     {
         var key = (text, width, size, height);
         if (measurements.TryGetValue(key, out float result)) return result;
@@ -548,7 +613,7 @@ internal sealed class DialogueOverlay
     }
 
     private void AddText(List<UiControl> next, string name, string text, float left, ref float y,
-        float width, int size, int height, UiPainter painter, Vector4 colour)
+        float width, int size, int height, Ruler painter, Vector4 colour)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
         float row = Measure(painter, text, width, size, height) + size * .35f;
@@ -561,7 +626,7 @@ internal sealed class DialogueOverlay
         next.Add(new(Prefix + name, "Button", new(left, top, width, height), text, Prefix + name, "", enabled,
             Style(size, "Center"), Backing, Secondary, Focus));
 
-    private void AddNames(List<UiControl> next, WorldSnapshot view, ConversationView talk, UiPainter painter, int width, int height, float line)
+    private void AddNames(List<UiControl> next, WorldSnapshot view, ConversationView talk, Ruler painter, int width, int height, float line)
     {
         var taken = new List<UiRect> { zone };
         var captioner = stealthView.GetValue(player);

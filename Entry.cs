@@ -17,7 +17,7 @@ public sealed class Entry : IMod
             var overlay = new DialogueOverlay(context, typeof(WorldCamera).Assembly, settings);
             context.AddSystem("face-each-other", build => new FaceEachOther(build.Find<DialogueSystem>(), settings), SystemAnchor.End);
             settings.Status = "Ready";
-            context.Log("Dialogue Unframed 2.2.1 enabled for native conversations.");
+            context.Log("Dialogue Unframed 2.2.2 enabled for native conversations.");
         }
         catch (Exception error)
         {
