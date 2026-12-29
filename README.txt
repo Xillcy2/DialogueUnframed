@@ -1,5 +1,5 @@
-Dialogue Unframed 2.2.2 for MeitouClient on Windows
-Needs the newest Meitou (built and tested on Meitou 0.48.0). An older
+Dialogue Unframed 2.3.0 for MeitouClient on Windows
+Needs the newest Meitou (built and tested on Meitou 0.57.0). An older
 Meitou does not load it and says which version it needs: update Meitou in the
 launcher.
 
@@ -20,6 +20,13 @@ the way they face); a camera already in front of them keeps its angle. The
 game lets the player character finish settling into a standing pose before
 pausing. Turn the shot off in the Mods settings if you prefer to keep your
 current view.
+
+Story moments (2.3.0): another mod can send the camera to somebody for a single
+line, without opening a conversation. The view glides in, the line shows, and
+the view glides back by itself while the game keeps running. Escape, moving the
+camera, opening a window or a real conversation ends one. On its own this mod
+never starts one. NEMORA - Life Stories uses it. Turn it off with Story moments
+in the Mods settings.
 
 Dialogue sits low and centered by default. Warm-white text, a small gold
 selection marker and one soft dark fade keep the choices readable over the

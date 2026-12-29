@@ -16,8 +16,9 @@ public sealed class Entry : IMod
         {
             var overlay = new DialogueOverlay(context, typeof(WorldCamera).Assembly, settings);
             context.AddSystem("face-each-other", build => new FaceEachOther(build.Find<DialogueSystem>(), settings), SystemAnchor.End);
+            context.AddUi(new Moments.Keys());
             settings.Status = "Ready";
-            context.Log("Dialogue Unframed 2.2.2 enabled for native conversations.");
+            context.Log("Dialogue Unframed 2.3.0 enabled for native conversations and story moments.");
         }
         catch (Exception error)
         {
@@ -64,6 +65,9 @@ public sealed class DialogueSettings
 
     [Setting("Frame the speaker when dialogue opens", Hint = "Move and zoom the camera once to show the speaker from head to feet.")]
     public bool AutoFrame { get; set; } = true;
+
+    [Setting("Story moments", Hint = "Other mods may move the camera to someone for a single line, such as NEMORA's story moments. Escape or moving the camera ends one.")]
+    public bool StoryMoments { get; set; } = true;
 
     [Setting("Enable speaker camera shortcut", Hint = "Press F8 during a conversation to frame the current speaker again.")]
     public bool Camera { get; set; }

@@ -75,6 +75,11 @@ internal sealed class DialogueOverlay
         widthField = Field(owner, "Width");
         heightField = Field(owner, "Height");
         screensField = Field(owner, "FaithfulScreens");
+        if (AccessTools.Property(owner, "Picking") is { } found && AccessTools.Method(found.PropertyType, "Blockers") is { } solid
+            && AccessTools.Property(solid.ReturnType.GenericTypeArguments[^1].GenericTypeArguments[0], "T") is { } distance
+            && AccessTools.Method(found.PropertyType, "FaceHit") is { } wall && AccessTools.Property(found.PropertyType, "ClosedBuildingHit") is { } house)
+            (picking, blockers, hitAt, faceHit, closed) = (found, solid, distance, wall, house);
+        else context.Log("Story moments cannot check for walls in this game version.");
         standardPixels = Property(owner, "StandardPixels");
         project = Method(owner, "Project", typeof(Vector3));
         stealthView = Property(owner, "StealthView");
@@ -129,6 +134,7 @@ internal sealed class DialogueOverlay
     private static void AfterFrameControls(object __instance, List<UiControl> __0)
     {
         var mod = current;
+        if (mod != null && !mod.failed && ReferenceEquals(__instance, mod.player)) mod.DrawMoment(__0);
         if (mod == null || mod.failed || !mod.settings.DialoguePriority || !ReferenceEquals(__instance, mod.player)
             || mod.screensField.GetValue(mod.player) is not MyGuiScreenHost host
             || host.OpenScreens.LastOrDefault() != "dialogue") return;
@@ -297,6 +303,7 @@ internal sealed class DialogueOverlay
         if (SameBranch(branch, talk) || (!frameOpening && branch == null)) return;
 
         bool opening = branch == null && talk != null;
+        if (talk != null) moment = null;   // a real conversation takes over, and gives back the view from before the moment
         if (talk == null)
         {
             alternate = false;
@@ -318,17 +325,112 @@ internal sealed class DialogueOverlay
         var actor = world.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == who);
         if (actor == null) return;
 
-        var feet = actor.Position;
-        var anchor = (Vector3)tagAnchor.Invoke(stealthView.GetValue(player), new object[] { actor, feet });
-        float height = Math.Max(18, anchor.Y - feet.Y);
         // Only the NPC the turn system turned has a facing known to point at the player; any other speaker keeps today's framing.
         float? face = null;
         if (settings.FaceEachOther && who == branch.Npc && FaceEachOther.Published is { } hold
             && hold.Npc == branch.Npc && hold.Player == branch.Player && !float.IsNaN(hold.NpcTarget))
             face = hold.NpcTarget;
-        var (before, after) = camera.Focus(feet, height, face, (CharacterId?)follow.GetValue(player), value => follow.SetValue(player, value));
+        Frame(actor, face, null);
+    }
+
+    private float HeightOf(CharacterSnapshot actor) =>
+        Math.Max(18, ((Vector3)tagAnchor.Invoke(stealthView.GetValue(player), new object[] { actor, actor.Position })).Y - actor.Position.Y);
+
+    private void Frame(CharacterSnapshot actor, float? face, CharacterId? keep, (float, float)? shot = null)
+    {
+        var feet = actor.Position;
+        float height = HeightOf(actor);
+        var (before, after) = camera.Focus(feet, height, face, (CharacterId?)follow.GetValue(player), value => follow.SetValue(player, value), keep, shot);
         if (!float.IsNaN(before))
             context.Log($"Camera shot: speaker face angle {MathF.Abs(before) / FacingMath.Degree:0} deg -> {MathF.Abs(after) / FacingMath.Degree:0} deg.");
+    }
+
+    private readonly PropertyInfo picking, closed, hitAt;
+    private readonly MethodInfo blockers, faceHit;
+    private const float MomentReach = 1200, MomentFade = .35f;
+    private sealed record Moment(CharacterId Who, string Name, string Text, float Seconds, long Began);
+    private Moment moment;
+
+    internal static bool MomentsOn => current is { failed: false } mod && mod.settings.StoryMoments && mod.settings.AutoFrame;
+    internal static bool MomentBusy => current is { } mod && (mod.moment != null || mod.branch != null || mod.camera.Busy);
+
+    internal static bool ShowMoment(CharacterId who, string name, string text, float seconds)
+    {
+        if (!MomentsOn || MomentBusy || string.IsNullOrWhiteSpace(text)) return false;
+        var mod = current;
+        try
+        {
+            if (mod.player == null || mod.session is not WorldSession world || mod.screensField.GetValue(mod.player) is not MyGuiScreenHost host
+                || host.OpenScreens.Any() || world.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == who) is not { } actor) return false;
+            var at = world.Camera.Save();
+            if (!at.WasFree && Vector2.Distance(at.PivotXz, new Vector2(actor.Position.X, actor.Position.Z)) > MomentReach) return false;
+            mod.camera.SetSession(world);
+            float face = float.IsNaN(actor.DrawYaw) ? actor.Yaw : actor.DrawYaw;
+            if (ConversationCamera.ClearShot(world.Camera, actor.Position, mod.HeightOf(actor), face, mod.Unblocked) is not { } shot) return false;
+            mod.Frame(actor, face, who, shot);
+            mod.moment = new(who, name ?? "", text, seconds, Environment.TickCount64);
+            mod.Remember($"{name}: {text}");
+            return true;
+        }
+        catch (Exception error) { mod.Fail(error); return false; }
+    }
+
+    /// <summary>Nothing solid between the two points, by the test the game's own mouse pick uses (walls it cuts away do not count).</summary>
+    private bool Unblocked(Vector3 eye, Vector3 chest)
+    {
+        if (picking == null) return true;   // a game version without it: the shot a conversation would get
+        var pick = picking.GetValue(player);
+        var line = chest - eye;
+        float length = line.Length();
+        line /= length;
+        // Someone in a house that is not opened up in the view is under its roof.
+        if (closed.GetValue(pick) is Func<Vector3, Vector3, float, bool, bool, float?> inside && inside(eye, line, length, true, false) != null) return false;
+        // Both ways: a camera inside a wall sees only the back of it.
+        var met = (System.Runtime.CompilerServices.ITuple)blockers.Invoke(pick, new object[] { eye, line });
+        if ((float)met[0] < length) return false;
+        // Every hit counts, also of the shack the speaker stands in (the game's own pick looks past that one).
+        foreach (var hit in (System.Collections.IEnumerable)met[1]) if ((float)hitAt.GetValue(hit) < length) return false;
+        return faceHit.Invoke(pick, new object[] { eye, line, length }) == null
+            && faceHit.Invoke(pick, new object[] { chest, -line, length }) == null;
+    }
+
+    internal static bool StopMoment()
+    {
+        if (current is not { moment: not null } mod) return false;
+        mod.moment = null;
+        mod.camera.Return();
+        return true;
+    }
+
+    private void DrawMoment(List<UiControl> controls)
+    {
+        if (moment is not { } now) return;
+        try
+        {
+            float age = (Environment.TickCount64 - now.Began) / 1000f;
+            if (session is not WorldSession world || camera.Released(world, (CharacterId?)follow.GetValue(player))) { moment = null; return; }
+            if (age > now.Seconds || screensField.GetValue(player) is not MyGuiScreenHost host || host.OpenScreens.Any()
+                || !world.CurrentSnapshot.Characters.Any(c => c.Id == now.Who)) { StopMoment(); return; }
+            if (canMeasure.GetValue(player) is not true || textures.GetValue(player) is not UiTextureStore store) return;
+            var painter = new Ruler(measureText, player, store);
+            int width = (int)widthField.GetValue(player), height = (int)heightField.GetValue(player);
+            float line = (float)standardPixels.GetValue(player);
+            int speech = (int)(Math.Clamp(Math.Max(line, height * .025f), 20, 50) * settings.Speech / 100), small = (int)(speech * .78f);
+            float column = Math.Min(width * .9f, 26 * speech), left = (width - column) / 2, y = 0;
+            var next = new List<UiControl>();
+            AddText(next, "speaker", now.Name, left, ref y, column, small, height, painter, Focus);
+            AddText(next, "speech", now.Text, left, ref y, column, speech, height, painter, Voice);
+            // Above the HUD bar. The line fades in while the camera is on its way, and out before it leaves.
+            float top = height * .73f - y, shown = Math.Clamp(Math.Min((age - .25f) / MomentFade, (now.Seconds - age) / MomentFade), 0, 1);
+            for (int i = 0; i < next.Count; i++)
+                next[i] = next[i] with { Bounds = next[i].Bounds with { Y = next[i].Bounds.Y + top }, TextColour = (next[i].TextColour ?? Voice) with { W = shown },
+                    Properties = new Dictionary<string, string>(next[i].Properties) { ["TextAlign"] = "Center" } };
+            // Taller than the text, so the fade has room above and below a single line.
+            zone = new(left, top - speech, column, y + 2 * speech);
+            if (settings.SoftBacking && shown > .5f) AddSoftBacking(next, painter, 96, width);
+            controls.AddRange(next);
+        }
+        catch (Exception error) { Fail(error); }
     }
 
     private static bool SameBranch(ConversationView a, ConversationView b) =>

@@ -13,6 +13,10 @@ internal sealed class ConversationCamera
     private CharacterId? originalFollow;
     private Action<CharacterId?> setFollow;
     private Move move;
+    private CharacterId? track;
+    private CameraRig.Saved? settled;
+
+    public bool Busy => move != null || original != null;
 
     private sealed class Move(CameraRig.Saved from, CameraRig.Saved to, bool returning)
     {
@@ -36,8 +40,11 @@ internal sealed class ConversationCamera
     /// strategy camera, the shot's yaw is turned only as far as it takes to see the face (<see cref="FacingMath.ShotYaw"/>, 60°).
     /// Returns the camera's angle to the face before and after, in radians (NaN without a speaker facing).
     /// </summary>
-    public (float Before, float After) Focus(Vector3 feet, float height, float? speakerYaw, CharacterId? follow, Action<CharacterId?> writeFollow)
+    public (float Before, float After) Focus(Vector3 feet, float height, float? speakerYaw, CharacterId? follow, Action<CharacterId?> writeFollow,
+        CharacterId? keep = null, (float Yaw, float Pitch)? shot = null)
     {
+        track = keep;
+        settled = null;
         var rig = session.Camera;
         var current = rig.Save();
         if (original == null)
@@ -52,20 +59,45 @@ internal sealed class ConversationCamera
         (float Before, float After) angle = (float.NaN, float.NaN);
         if (speakerYaw is { } face && !current.WasFree)
         {
-            float shot = FacingMath.ShotYaw(yaw, face, 60 * radians);
-            angle = (FacingMath.Wrap(yaw - face), FacingMath.Wrap(shot - face));
-            yaw = shot;
+            float turned = FacingMath.ShotYaw(yaw, face, 60 * radians);
+            angle = (FacingMath.Wrap(yaw - face), FacingMath.Wrap(turned - face));
+            yaw = turned;
         }
+        if (shot is { } chosen) yaw = chosen.Yaw;
         var target = new CameraRig.Saved(new Vector2(feet.X, feet.Z), feet.Y, yaw,
-            Math.Clamp(rig.Current.Pitch, 18 * radians, 27 * radians), height * 2.5f, false, default);
+            shot?.Pitch ?? Math.Clamp(rig.Current.Pitch, 18 * radians, 27 * radians), height * ShotDistance, false, default);
         move = new Move(current, target, false);
         return angle;
     }
 
+    private const float ShotDistance = 2.5f;
+
+    /// <summary>
+    /// The angle for a story moment's shot: the one a conversation would use when nothing solid stands in it, else the nearest clear one to either
+    /// side, else the same from higher up. Null when the speaker cannot be seen from anywhere near.
+    /// </summary>
+    public static (float Yaw, float Pitch)? ClearShot(CameraRig rig, Vector3 feet, float height, float face, Func<Vector3, Vector3, bool> clear)
+    {
+        const float radians = MathF.PI / 180;
+        float first = FacingMath.ShotYaw(rig.Current.Yaw, face, 60 * radians), low = Math.Clamp(rig.Current.Pitch, 18 * radians, 27 * radians);
+        var chest = feet + new Vector3(0, height * .7f, 0);
+        foreach (float pitch in new[] { low, 45 * radians })
+            for (int i = 0; i < 9; i++)
+            {
+                float yaw = FacingMath.Wrap(first + (i + 1) / 2 * (i % 2 == 0 ? -25 : 25) * radians);
+                var eye = feet + height * ShotDistance * new Vector3(MathF.Cos(pitch) * MathF.Sin(yaw), MathF.Sin(pitch), MathF.Cos(pitch) * MathF.Cos(yaw));
+                if (clear(eye, chest)) return (yaw, pitch);
+            }
+        return null;
+    }
+
     public void Return()
     {
-        if (original is { } saved)
-            move = new Move(session.Camera.Save(), saved, true);
+        settled = null;
+        if (original is not { } saved) return;
+        if (track != null) setFollow(null);
+        track = null;
+        move = new Move(session.Camera.Save(), saved, true);
     }
 
     public void Advance(WorldSession world)
@@ -75,6 +107,7 @@ internal sealed class ConversationCamera
         if (active.LastPose is { } last && UserMoved(last, rig.Save()))
         {
             if (active.Returning) Reset();
+            else if (track != null) LetGo();   // a story moment lets go at once
             else move = null;
             return;
         }
@@ -93,12 +126,29 @@ internal sealed class ConversationCamera
                 setFollow(originalFollow);
                 Reset();
             }
+            else if (track != null)
+            {
+                setFollow(track);
+                settled = active.To;
+            }
             return;
         }
 
         float eased = t * t * (3 - 2 * t);
         Apply(rig, active.From, active.To, eased);
         active.LastPose = rig.Save();
+    }
+
+    /// <summary>The player turned, zoomed or moved the view after a story moment's glide ended. It then stays where they put it.</summary>
+    public bool Released(WorldSession world, CharacterId? following)
+    {
+        if (track == null) return true;
+        if (settled is not { } shot) return false;
+        var now = world.Camera.Save();
+        if (now.WasFree == shot.WasFree && following == track && Math.Abs(MathF.IEEERemainder(shot.Yaw - now.Yaw, MathF.Tau)) < .02f
+            && Math.Abs(shot.Pitch - now.Pitch) < .02f && Math.Abs(now.Distance / shot.Distance - 1) < .04f) return false;
+        LetGo();
+        return true;
     }
 
     private static bool UserMoved(CameraRig.Saved last, CameraRig.Saved now)
@@ -135,11 +185,20 @@ internal sealed class ConversationCamera
         return rig.Current;
     }
 
+    /// <summary>The player took the view: it stays with them, not with the speaker.</summary>
+    private void LetGo()
+    {
+        setFollow?.Invoke(originalFollow);
+        Reset();
+    }
+
     private void Reset()
     {
         original = null;
         originalFollow = null;
         setFollow = null;
         move = null;
+        track = null;
+        settled = null;
     }
 }
