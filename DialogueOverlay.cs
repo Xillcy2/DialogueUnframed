@@ -86,6 +86,7 @@ internal sealed class DialogueOverlay
         showNames = Property(owner, "ShowNames");
         tagAnchor = AccessTools.DeclaredMethod(stealthView.PropertyType, "TagAnchor")
             ?? throw new MissingMethodException(stealthView.PropertyType.FullName, "TagAnchor");
+        drawnHead = AccessTools.Property(stealthView.PropertyType, "DrawnHead");   // null in a game without it: framed as standing
         follow = Property(owner, "Follow");
         nativeAction = Method(window, "DialogueAction", typeof(MyGuiEvent));
         nativeChoices = Method(window, "Choices", typeof(ConversationView));
@@ -336,39 +337,65 @@ internal sealed class DialogueOverlay
     private float HeightOf(CharacterSnapshot actor) =>
         Math.Max(18, ((Vector3)tagAnchor.Invoke(stealthView.GetValue(player), new object[] { actor, actor.Position })).Y - actor.Position.Y);
 
+    /// <summary>For a story moment: as high as they are drawn. Someone crouching at a fire or lying dead is framed closer, or the text would cover them.</summary>
+    private float DrawnHeightOf(CharacterSnapshot actor)
+    {
+        float standing = HeightOf(actor);
+        var view = stealthView.GetValue(player);
+        return drawnHead?.GetValue(view) is Func<CharacterId, Vector3?> head && head(actor.Id) is { } at
+            ? Math.Clamp(at.Y + 4 - actor.Position.Y, 11, standing) : standing;
+    }
+
     private void Frame(CharacterSnapshot actor, float? face, CharacterId? keep, (float, float)? shot = null)
     {
         var feet = actor.Position;
-        float height = HeightOf(actor);
+        float height = keep != null ? DrawnHeightOf(actor) : HeightOf(actor);
         var (before, after) = camera.Focus(feet, height, face, (CharacterId?)follow.GetValue(player), value => follow.SetValue(player, value), keep, shot);
         if (!float.IsNaN(before))
             context.Log($"Camera shot: speaker face angle {MathF.Abs(before) / FacingMath.Degree:0} deg -> {MathF.Abs(after) / FacingMath.Degree:0} deg.");
     }
 
-    private readonly PropertyInfo picking, closed, hitAt;
+    private readonly PropertyInfo picking, closed, hitAt, drawnHead;
     private readonly MethodInfo blockers, faceHit;
     private const float MomentReach = 1200, MomentFade = .35f;
-    private sealed record Moment(CharacterId Who, string Name, string Text, float Seconds, long Began);
+    private sealed record Moment(CharacterId Who, string Name, string Text, float Seconds, long Began, Moment[] Rest);
     private Moment moment;
 
     internal static bool MomentsOn => current is { failed: false } mod && mod.settings.StoryMoments && mod.settings.AutoFrame;
     internal static bool MomentBusy => current is { } mod && (mod.moment != null || mod.branch != null || mod.camera.Busy);
 
-    internal static bool ShowMoment(CharacterId who, string name, string text, float seconds)
+    internal static bool ShowMoment(CharacterId who, string name, string text, float seconds) => ShowScene([who], [name], [text], [seconds]);
+
+    internal static bool ShowScene(CharacterId[] who, string[] names, string[] texts, float[] seconds)
     {
-        if (!MomentsOn || MomentBusy || string.IsNullOrWhiteSpace(text)) return false;
+        if (!MomentsOn || MomentBusy || texts.Any(string.IsNullOrWhiteSpace)) return false;
+        var all = who.Select((w, i) => new Moment(w, names[i] ?? "", texts[i], Math.Clamp(seconds[i], 2, 12), 0, [])).ToArray();
+        return Begin(all[0] with { Rest = all[1..] }, false);
+    }
+
+    /// <summary>Goes to one speaker. The view from before the first one is kept until the last is done.</summary>
+    private static bool Begin(Moment next, bool cut)
+    {
         var mod = current;
         try
         {
+            var (who, name, text, _, _, _) = next;
             if (mod.player == null || mod.session is not WorldSession world || mod.screensField.GetValue(mod.player) is not MyGuiScreenHost host
                 || host.OpenScreens.Any() || world.CurrentSnapshot.Characters.FirstOrDefault(c => c.Id == who) is not { } actor) return false;
             var at = world.Camera.Save();
             if (!at.WasFree && Vector2.Distance(at.PivotXz, new Vector2(actor.Position.X, actor.Position.Z)) > MomentReach) return false;
+            // The same person goes on speaking: the view stays.
+            if (cut && mod.moment?.Who == who)
+            {
+                mod.moment = next with { Began = Environment.TickCount64 };
+                mod.Remember($"{name}: {text}");
+                return true;
+            }
             mod.camera.SetSession(world);
             float face = float.IsNaN(actor.DrawYaw) ? actor.Yaw : actor.DrawYaw;
-            if (ConversationCamera.ClearShot(world.Camera, actor.Position, mod.HeightOf(actor), face, mod.Unblocked) is not { } shot) return false;
+            if (ConversationCamera.ClearShot(world.Camera, actor.Position, mod.DrawnHeightOf(actor), face, mod.Unblocked) is not { } shot) return false;
             mod.Frame(actor, face, who, shot);
-            mod.moment = new(who, name ?? "", text, seconds, Environment.TickCount64);
+            mod.moment = next with { Began = Environment.TickCount64 };
             mod.Remember($"{name}: {text}");
             return true;
         }
@@ -409,6 +436,9 @@ internal sealed class DialogueOverlay
         {
             float age = (Environment.TickCount64 - now.Began) / 1000f;
             if (session is not WorldSession world || camera.Released(world, (CharacterId?)follow.GetValue(player))) { moment = null; return; }
+            if (age > now.Seconds)
+                for (var rest = now.Rest; rest.Length > 0; rest = rest[1..])
+                    if (Begin(rest[0] with { Rest = rest[1..] }, true)) return;
             if (age > now.Seconds || screensField.GetValue(player) is not MyGuiScreenHost host || host.OpenScreens.Any()
                 || !world.CurrentSnapshot.Characters.Any(c => c.Id == now.Who)) { StopMoment(); return; }
             if (canMeasure.GetValue(player) is not true || textures.GetValue(player) is not UiTextureStore store) return;

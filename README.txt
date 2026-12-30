@@ -1,4 +1,4 @@
-Dialogue Unframed 2.3.0 for MeitouClient on Windows
+Dialogue Unframed 2.4.0 for MeitouClient on Windows
 Needs the newest Meitou (built and tested on Meitou 0.57.0). An older
 Meitou does not load it and says which version it needs: update Meitou in the
 launcher.
@@ -21,9 +21,11 @@ game lets the player character finish settling into a standing pose before
 pausing. Turn the shot off in the Mods settings if you prefer to keep your
 current view.
 
-Story moments (2.3.0): another mod can send the camera to somebody for a single
-line, without opening a conversation. The view glides in, the line shows, and
-the view glides back by itself while the game keeps running. Escape, moving the
+Story moments: another mod can send the camera to somebody for a line, or to
+several people who talk to each other (2.4.0), without opening a conversation.
+The view goes from one speaker to the next and glides back by itself after the
+last one, while the game keeps running. Someone sitting, crouching or lying
+down is framed closer. Escape, moving the
 camera, opening a window or a real conversation ends one. On its own this mod
 never starts one. NEMORA - Life Stories uses it. Turn it off with Story moments
 in the Mods settings.

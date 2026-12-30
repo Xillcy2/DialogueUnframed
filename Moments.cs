@@ -10,7 +10,7 @@ namespace DialogueUnframed;
 /// </summary>
 public static class Moments
 {
-    public const int Version = 1;
+    public const int Version = 2;
 
     /// <summary>The player has story moments on and the overlay works.</summary>
     public static bool Available => DialogueOverlay.MomentsOn;
@@ -24,6 +24,14 @@ public static class Moments
     /// </summary>
     public static bool Show(CharacterId speaker, string name, string text, float seconds) =>
         DialogueOverlay.ShowMoment(speaker, name, text, Math.Clamp(seconds, 2, 12));
+
+    /// <summary>
+    /// Shows up to eight lines, one after the other. The view goes straight from one speaker to the next and glides back after the last.
+    /// The four arrays belong together. False, with nothing shown, for the reasons Show has. A later speaker who cannot be seen is skipped.
+    /// </summary>
+    public static bool ShowScene(CharacterId[] speakers, string[] names, string[] texts, float[] seconds) =>
+        speakers is { Length: > 0 and <= 8 } && names?.Length == speakers.Length && texts?.Length == speakers.Length && seconds?.Length == speakers.Length
+        && DialogueOverlay.ShowScene(speakers, names, texts, seconds);
 
     /// <summary>Ends the moment and gives the view back.</summary>
     public static void Stop() => DialogueOverlay.StopMoment();
